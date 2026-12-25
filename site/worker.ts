@@ -1,6 +1,7 @@
-type Env = {
+import { starResponse, type ExecutionContext, type StarSource } from "./stars"
+
+type Env = StarSource & {
   ASSETS: { fetch(request: Request): Promise<Response> }
-  CANONICAL_HOST: string
   ANY_HOST?: string
 }
 
@@ -43,12 +44,13 @@ function redirectToCanonical(url: URL, host: string): Response {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
 
     if (!env.ANY_HOST && (url.hostname !== env.CANONICAL_HOST || url.protocol !== "https:")) {
       return redirectToCanonical(url, env.CANONICAL_HOST)
     }
+    if (url.pathname === "/api/stars") return starResponse(request, env, ctx)
 
     const upstream = INSTALL_SCRIPTS[url.pathname]
     if (upstream && (request.method === "GET" || request.method === "HEAD")) {
