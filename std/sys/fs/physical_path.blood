@@ -4,8 +4,91 @@ namespace std
 /// Darwin `F_GETPATH` (`<sys/fcntl.h>`): returns the kernel's path for an open descriptor.
 priv const DARWIN_F_GETPATH: i32 = 50
 
-/// Buffer capacity for Darwin `F_GETPATH` (`MAXPATHLEN` is 1024, rounded up with slack).
+/// Darwin `MAXPATHLEN` (1024) with room for the `getattrlist` header and alignment.
 priv const DARWIN_PATH_MAX: u64 = 1040
+
+/// Darwin `struct attrlist` requesting only `ATTR_CMN_FULLPATH` (`<sys/attr.h>`).
+@derive(Copy)
+@repr(C)
+priv struct DarwinPathAttributes {
+    priv bitmap_count: u16 = 5,
+    priv reserved: u16 = 0,
+    priv common: u32 = 0x0800_0000,
+    priv volume: u32 = 0,
+    priv directory: u32 = 0,
+    priv file: u32 = 0,
+    priv fork: u32 = 0,
+}
+
+@target(os: "macos")
+priv shareable extern service DarwinPathSys {
+    priv fn getattrlist(
+        path: std.ffi.CStr, mut attrs: DarwinPathAttributes, mut buf: [u8], options: u32,
+    ) -> i32 fails { std.os.Errno } = "getattrlist";
+}
+
+/// The kernel's spelling without opening the target, or `None` on unsupported volumes.
+priv fn darwin_full_path(path: str, options: u32) -> Option<str> needs { std.mem.Arena } fails { std.os.Errno } {
+    let attrs = DarwinPathAttributes {}
+    let prefix = try {
+        std.ffi.CStr.from_bytes(path)?
+    } catch {
+        std.Malformed => fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let buf: [u8] = std.slice.new<u8>(DARWIN_PATH_MAX, 0)
+    // FSOPT_REPORT_FULLSIZE lets us reject a truncated result.
+    let flags = options | 0x0004
+    loop {
+        let step: std.os.Attempt<i32> = try {
+            .Done(provide { DarwinPathSys } { DarwinPathSys.getattrlist(prefix, mut attrs, mut buf, flags)? })
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOTSUP || code == std.rt.TH_EOPNOTSUPP { return .None }
+                std.os.interrupted(code)
+            }
+        }
+        if std.os.settle(step)? is .Some { break }
+    }
+    // The record starts with its size and one attrreference_t, offset relative to itself.
+    let size = std.bytes.load_u32_le(buf, 0).to_u64()
+    let start = 4 + std.bytes.load_u32_le(buf, 4).to_u64()
+    let len = std.bytes.load_u32_le(buf, 8).to_u64()
+    if size > buf.len() { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    if start < 12 || len < 2 || start + len > size || buf[start + len - 1] != 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    try {
+        .Some(std.bytes.to_str(buf[start..start + len - 1])?)
+    } catch {
+        std.Malformed => fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
+/// Recover the spelling of the longest surviving prefix after ResolveWalk expanded links.
+priv fn darwin_stored_path(path: str, existing_end: u64) -> str fails { std.os.Errno } {
+    loop (end = existing_end) {
+        if end <= 1 { return path.clone() }
+        let prefix = path[0..end]
+        let result = try {
+            // FSOPT_NOFOLLOW_ANY refuses a symlink swapped in after the walk.
+            provide { Arena } { darwin_full_path(prefix, 0x0800)? }
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ELOOP || code == std.os.ENOSPC || code == std.os.ENAMETOOLONG {
+                    return path.clone()
+                }
+                if code != std.os.ENOENT && code != std.os.ENOTDIR { fail std.os.Errno { code } }
+                let .Some(parent) = std.path.parent_view(prefix) else { return path.clone() }
+                continue(parent.len())
+            }
+        }
+        let .Some(stored) = result else { return path.clone() }
+        let tail = path[end..path.len()]
+        if stored == "/" && tail.starts_with("/") { return tail.clone() }
+        stored.push(tail)
+        return stored
+    }
+}
 
 priv fn physical_path_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr")
 
@@ -28,6 +111,9 @@ priv fn physical_path_io_errno(kind: std.sys.IoKind) -> i32 {
 }
 
 priv fn physical_path_darwin(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    // Unlike ResolveWalk, this lookup must follow links and require the entire path.
+    let result = provide { Arena } { darwin_full_path(path, 0)? }
+    if result is .Some(stored) { return stored }
     let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
     defer std.os.close_quiet(move fd)
     std.sys.darwin_fd_path(fd.borrow().raw_fd())?
@@ -146,9 +232,9 @@ priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.
 /// before `CreateFileW` opens them, so `missing\..\existing` resolves to `existing` without
 /// inspecting `missing` (while POSIX fails `ENOENT`).
 ///
-/// On macOS (`F_GETPATH`) and Windows (`GetFinalPathNameByHandleW`), the returned path uses the
-/// filesystem's stored case. On macOS, `F_GETPATH` opens the target with `O_RDONLY`, so search-only
-/// (`0111`) directories fail with `EACCES`. On Windows, a leading `\\?\` verbatim prefix is
+/// On macOS (`ATTR_CMN_FULLPATH`) and Windows (`GetFinalPathNameByHandleW`), the returned path uses
+/// the filesystem's stored case. Only macOS volumes without that attribute require read permission
+/// for the `F_GETPATH` fallback. On Windows, a leading `\\?\` verbatim prefix is
 /// stripped only when reopening the normalized path without following reparse points yields the
 /// same `FileIdInfo` identity; otherwise the verbatim path is kept. On Linux, symlink expansion
 /// and dot folding run via [[std.sys.SystemFs]] and do not recover stored case on

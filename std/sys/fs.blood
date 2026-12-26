@@ -166,7 +166,10 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// path or a missing component before `..` fails `NotFound`, a non-directory parent
     /// (including before `..`) fails `NotDir`, and a symlink cycle fails `ELOOP`. If the path
     /// or a link in its final component ends in a separator or a `.` component, resolving
-    /// an existing non-directory fails `NotDir`.
+    /// an existing non-directory fails `NotDir`. On macOS, `SystemFs` uses `ATTR_CMN_FULLPATH`
+    /// where supported to recover stored case and canonicalize firmlinks in the existing
+    /// prefix (e.g. `/System/Volumes/Data/Users` becomes `/Users`). Missing components
+    /// keep their spelling.
     fn resolve(path: str) -> str fails { std.sys.IoError };
     /// Whether anything stands at `path` (`lstat`, so a dangling symlink counts). A missing
     /// entry, or a parent that is no directory, answers `false`; any other failure fails.
@@ -629,7 +632,8 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         defer std.rt.exit_blocking(tok);
         let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
         let need_dir = resolve_needs_dir_in(flavor, path)
-        loop {
+        let existing_end: Option<u64> = .None
+        let resolved = loop {
             match std.path.resolve_next(mut w) {
                 std.Option.None {} => break std.path.resolve_finish(w),
                 std.Option.Some { value: cand } => {
@@ -647,6 +651,8 @@ pub layer std.sys.SystemFs: std.sys.Fs {
                             fail io_of(code, path)
                         },
                     };
+                    // A concurrent create can make a previously missing parent visible.
+                    if !(step is .Missing) { existing_end = .None }
                     match step {
                         .Link(link) => resolve_follow_link(mut w, link, path, mut need_dir)?,
                         .NonUtf8 => fail std.sys.io(.Invalid, path),
@@ -658,13 +664,25 @@ pub layer std.sys.SystemFs: std.sys.Fs {
                                 fail std.sys.io(.NotDir, path)
                             }
                         },
-                        .Missing => if resolve_next_is_parent(w) {
-                            fail std.sys.io(.NotFound, path)
+                        .Missing => {
+                            if resolve_next_is_parent(w) { fail std.sys.io(.NotFound, path) }
+                            // A missing prefix cannot be crossed by `..`, so this boundary
+                            // remains valid through the rest of a successful walk.
+                            if std.os.target() is .MacOs && existing_end.is_none() && std.path.parent_view(cand) is .Some(parent) {
+                                existing_end = .Some(parent.len())
+                            }
                         },
                     };
                     continue
                 },
             }
+        }
+        if !(std.os.target() is .MacOs) { return resolved }
+        let end = existing_end.unwrap_or(resolved.len())
+        try {
+            darwin_stored_path(resolved, end)?
+        } catch {
+            std.os.Errno { code } => fail io_of(code, path)
         }
     }
     fn exists(path: str) -> bool fails { std.sys.IoError } {

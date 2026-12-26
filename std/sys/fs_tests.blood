@@ -4286,6 +4286,55 @@ test "AtomicFile.commit_durable_staged distinguishes sync, close, rename, and po
 
 namespace std;
 
+test "macOS resolve preserves a suffix that vanished after the symlink walk" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("resolve_vanished")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let dir = "$root/MyDir"
+        std.sys.Fs.create_dir(dir)?
+        let prefix = if std.sys.Fs.exists("$root/mydir")? { "$root/mydir" } else { dir.clone() }
+        // The walk saw the full path, but one or more components are now gone.
+        for tail in ["Leaf", "Missing/Leaf"] {
+            let path = "$prefix/$tail"
+            assert darwin_stored_path(path, path.len())? == "$dir/$tail"
+        }
+        std.sys.Fs.write("$dir/File", [])?
+        let changed = "$prefix/File/Leaf"
+        assert darwin_stored_path(changed, changed.len())? == "$dir/File/Leaf"
+        std.sys.Fs.symlink(".", "$dir/Link")?
+        let swapped = "$dir/Link/File"
+        assert darwin_stored_path(swapped, swapped.len())? == swapped
+        // Stored root "/" plus a missing suffix must not duplicate the leading slash.
+        let root_st = std.sys.Fs.stat("/")?
+        let vol_root = "/.vol/${root_st.dev}/${root_st.inode}"
+        if std.sys.Fs.exists(vol_root)? {
+            assert std.sys.Fs.resolve("$vol_root/missing")? == "/missing"
+        }
+        // Long on-disk NFD spelling (> PATH_MAX) causes getattrlist ENOSPC; fall back to input.
+        let nfd_seg = std.text.repeat("\u{1112}\u{1161}\u{11AB}", 25)
+        let nfc_seg = std.text.repeat("한", 25)
+        let nfc_dir = root.clone()
+        std.sys.Fs.create_dir("$nfc_dir/$nfd_seg")?
+        if std.sys.Fs.exists("$nfc_dir/$nfc_seg")? {
+            nfc_dir = "$nfc_dir/$nfc_seg"
+            for _ in 0..4 {
+                std.sys.Fs.create_dir("$nfc_dir/$nfd_seg")?
+                nfc_dir = "$nfc_dir/$nfc_seg"
+            }
+            let full_err: Option<i32> = try {
+                let _ = provide { Arena } { darwin_full_path(nfc_dir, 0x0800)? }
+                .None
+            } catch {
+                std.os.Errno { code } => .Some(code)
+            }
+            assert full_err == .Some(std.os.ENOSPC)
+            assert std.sys.Fs.resolve(nfc_dir)? == nfc_dir
+        }
+    }
+}
+
 priv layer EioReplaceModeProbe: ReplaceModeProbe {
     fn lstat_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
         std.os.EIO
@@ -4865,6 +4914,42 @@ fn resolve_err_is(path: str, want: std.sys.IoKind) -> bool needs { std.sys.Fs } 
         false
     } catch {
         std.sys.IoError { kind, path: err_path } => kind == want && err_path == path,
+    }
+}
+
+test "SystemFs.resolve and physical_path recover stored case without read permission on macOS" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("resolve_case")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let dir = "$root/MyDir"
+        let file = "$dir/Note.txt"
+        std.sys.Fs.create_dir(dir)?
+        std.sys.Fs.write(file, [1])?
+        assert resolve_err_is("$dir/missing/../Note.txt", .NotFound)
+        // A case-sensitive volume has no alternate spelling for this directory.
+        if !std.sys.Fs.exists("$root/mydir")? { return }
+        assert std.sys.Fs.resolve("$root/mydir/NOTE.TXT")? == file
+        assert std.sys.Fs.resolve("$root/MYDIR")? == dir
+        assert std.sys.Fs.resolve("$root/mydir/../MYDIR/.")? == dir
+        std.sys.Fs.symlink("mydir/note.TXT", "$root/link")?
+        assert std.sys.Fs.resolve("$root/link")? == file
+        assert std.sys.Fs.resolve("$root/mydir/New/Leaf")? == "$dir/New/Leaf"
+        provide { FsPipeSys } {
+            let _ = FsPipeSys.chmod(file, 0)?
+            let _ = FsPipeSys.chmod(dir, 0o111)?
+            defer { let _ = try FsPipeSys.chmod(dir, 0o700) }
+            assert std.sys.Fs.resolve("$root/mydir/NOTE.TXT")? == file
+            provide { std.os.Libc } {
+                assert std.os.physical_path("$root/mydir")? == dir
+                assert std.os.physical_path("$root/mydir/NOTE.TXT")? == file
+            }
+            if std.os.current_euid() != .Some(0) {
+                let _ = FsPipeSys.chmod(dir, 0)?
+                assert resolve_err_is("$root/mydir/NOTE.TXT", .Denied)
+            }
+        }
     }
 }
 
