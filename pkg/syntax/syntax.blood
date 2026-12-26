@@ -84,9 +84,12 @@ priv const SYNTAX_SHELL_SAVE_DEPTH: u64 = 30u64
 /// Inline delimiter byte prefix stored in `State.Heredoc` (exact match up to this length).
 priv const SYNTAX_HEREDOC_INLINE_LEN: u64 = 21u64
 
-/// `Lexer.flags` bit enabling JSX/TSX closing-tag veto on `</tag>` (`start("jsx")` / `start("tsx")`).
-/// In `.WebScript` mode, bits 1..7 store the upper 7 bits of the `for (...)` header bitmask
-/// (combined paren+brace nesting depths `8..14`) outside `State.Template`.
+/// `Lexer.flags` bit enabling JSX/TSX mode (`start("jsx")` / `start("tsx")`): tag/text/expression
+/// tracking, literal multiline attribute strings, and the closing-tag veto on `</tag>`.
+/// In non-JSX `.WebScript` mode, bits 1..7 store the upper 7 bits of the `for (...)` header bitmask
+/// (combined paren+brace nesting depths `8..14`) outside `State.Template`. In JSX/TSX mode, bits
+/// 1..7 hold the low 7 bits of the packed 31-bit JSX state (with the high 24 bits in
+/// `Lexer.next_fp[40..63]`), keeping `for_mask` at 8 bits and `WsCtx.ext` at 1 `case` slot.
 /// In `.Shell` mode, bits 0, 6, and 7 are unused by the flags below and hold the snapshotted
 /// 3-bit line-entry state mode (`SH_ENTRY_*`) while a mid-line `next` walk is active.
 /// In `.C` mode, bit 0 is reused as `SYNTAX_FLAG_C_ESC` and bit 1 as `SYNTAX_FLAG_C_BLOCK_STAR`.
@@ -178,7 +181,7 @@ priv const SYNTAX_WS_CASE_STATE_SHIFT: u32 = 4u32
 priv const SYNTAX_WS_CASE_STATE_MAX: u32 = 14u32
 priv const SYNTAX_WS_CASE_MASK: u32 = 0xFFu32
 priv const SYNTAX_WS_ANCHOR_MAX: u32 = 15u32
-/// 32-bit `WsCtx.ext` stack of up to 4 nested active `switch` `case` labels (8 bits each, slot 0
+/// 32-bit `WsCtx.ext` stack of up to 4 nested active `switch` `case` labels (1 persisted outer slot in `jsx`/`tsx`; 8 bits each, slot 0
 /// innermost in bits `0..7`), persisted in the top half of `Lexer.next_fp` outside
 /// `State.Template` (leaving 32 bits for the WebScript rolling FNV-1a fingerprint, since
 /// `(h ^ b).wrapping_mul(P) & FP_MASK` commutes with `mod 2^32`):
@@ -243,7 +246,7 @@ priv const SYNTAX_WS_MASK_MAX: u32 = 0xFFFu32
 priv const SYNTAX_TPL_CTRL_BITS: u32 = 24u32
 /// Combined `paren_depth + brace_depth` slots tracked for `for (...)` headers in `WsCtx.masks` bits 24..31.
 priv const SYNTAX_WS_FOR_BITS: u32 = 8u32
-/// Extended `for (...)` header depth cap combining `WsCtx.masks` bits 24..31 and `Lexer.flags` bits 1..7.
+/// Extended non-JSX `for (...)` header depth cap combining `WsCtx.masks` bits 24..31 and `Lexer.flags` bits 1..7.
 priv const SYNTAX_WS_FOR_EXT_BITS: u32 = 15u32
 
 /// Sentinel `Lexer.next_at` value when no contiguous `next` cursor is active outside
@@ -272,8 +275,9 @@ priv const SYNTAX_FNV_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64
 priv const SYNTAX_FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64
 
 /// Compact 8-byte `Lexer` storage for WebScript `WsCtx.{masks, packed}` (keeping `Lexer` at 64
-/// bytes; the 32-bit `WsCtx.ext` lives in `Lexer.next_fp[32..63]` outside `State.Template`,
-/// losslessly in `Lexer.next_fp[0..31]` during a plain top-level template (`depth == 1 && braces[0] == 0`),
+/// bytes; outside `State.Template`, `WsCtx.ext` lives in `Lexer.next_fp[32..63]` in `js`/`ts` (or
+/// `next_fp[32..39]` in `jsx`/`tsx`, leaving `next_fp[40..63]` for the JSX stack),
+/// losslessly in `Lexer.next_fp[0..31]` (bits `0..7` in `jsx`/`tsx`) during a plain top-level template (`depth == 1 && braces[0] == 0`),
 /// or compacted via `syntax_ws_pack_ext12` in `Lexer.next_at[7..18]` (`hi_used <= 7`) / `packed`
 /// via unused `WsPrev` tags `1, 3, 4, 5, 7` (`hi_used >= 8`) for nested interpolations). In `.Shell` mode,
 /// `masks` holds a mid-line heredoc opener byte offset
@@ -295,14 +299,14 @@ priv struct WsCtx {
     /// Bits 12..23: `block_mask` (`{` at depth `d` opened a statement block, not an object literal).
     /// Bits 24..31: `for_mask` (delimiter opened at combined `paren_depth + brace_depth == d`
     /// is an active `for (...)` header, cleared on `of`, `;`, or the matching close delimiter;
-    /// top-level WebScript extends depths `8..14` into `Lexer.flags` bits 1..7).
+    /// non-JSX top-level WebScript extends depths `8..14` into `Lexer.flags` bits 1..7).
     priv masks: u32 = 0u32,
     /// Bits 0..2: `WsPrev` (0..7); bits 3..13: `paren_depth` (0..2047, sticky at max);
     /// bits 14..24: `brace_depth` (0..2047, sticky at max);
     /// bits 25..31: `angle_depth` (0..127, sticky at max) while in `.Decl`, or `aux_tag` (0..15) otherwise.
     priv packed: u32 = 0u32,
     /// 32-bit stack of up to 4 nested `(case_depth, case_state)` 8-bit `switch` `case` labels
-    /// (innermost in bits `0..7`, preserved across `.Decl` transitions).
+    /// (1 persisted outer slot in `jsx`/`tsx`; innermost in bits `0..7`, preserved across `.Decl` transitions).
     priv ext: u32 = 0u32,
 }
 
@@ -310,7 +314,7 @@ priv struct WsCtx {
 ///
 /// **Checkpoint contract:** `State` alone is NOT a complete incremental checkpoint. To stay at
 /// 64 bytes, `Lexer` stores companion cross-line metadata in private fields (`ws`, `tpl_block`,
-/// `flags`, and suspended `Template` `.Decl` depths / `for`-header spill bits in `next_fp`/`next_at`).
+/// `flags`, the packed JSX/TSX stack in `flags`/`next_fp`, and suspended `Template` `.Decl` depths / `for`-header spill bits in `next_fp`/`next_at`).
 /// Incremental callers must copy and compare the full `Lexer` value: `a.state() == b.state()`
 /// doesn't mean that both lexers go on the same way.
 @derive(Copy, Eq)
@@ -396,7 +400,7 @@ pub enum State {
 /// **WebScript brace & `/` contract:** To stay 64 bytes with zero heap allocation and without a
 /// full expression parser, `{` opens a statement block after `;`/`{`/`}`, control headers,
 /// declarations, and `switch` `case`/`default` `:` (up to 4 simultaneously active nested `case`
-/// labels at `case_depth` 1..=14, `case_state` 1..=14, balancing up to 13 nested `?`/`:` ternaries
+/// labels in `js`/`ts`, or 1 in `jsx`/`tsx`, at `case_depth` 1..=14, `case_state` 1..=14, balancing up to 13 nested `?`/`:` ternaries
 /// per label; a 14th nested `?` pops that label back to expression context instead of clamping,
 /// while an unparenthesized TypeScript inline object-type
 /// return annotation inside a `case` expression shares `:` with the `case` label; across nested
@@ -413,6 +417,39 @@ pub enum State {
 /// `{` immediately after a value expression with no `;` (e.g. `x\n{} /re/`) is conservatively
 /// treated as an expression/body brace so multiline `function`/`class` expression bodies, return
 /// types, and heritage expressions (e.g. `class extends {Base}.Base\n{} / re/`) keep `/` as division.
+///
+/// **JSX/TSX contract (`jsx` / `tsx`):** A 31-bit stack in `flags[1..7]` and `next_fp[40..63]`
+/// (keeping `Lexer` at 64 bytes and `State` unchanged; `for_mask` stays 8 bits and persisted outer
+/// `WsCtx.ext` keeps 1 `case` slot, while template-interpolation-local `WsCtx` stacks are
+/// unchanged) tracks up to 7 nibble frames (up to 49 nested open tags, 42 nested `{}` braces in a
+/// single expression, or 7 alternating text/expression frames; attribute expressions, direct
+/// JSX-valued attributes, and `<Foo<T>>` type arguments each take 1 marker nibble). Tag openers
+/// require `<` immediately adjacent to the tag name, `>`, or `/` (so `1 < 2` stays plain, while
+/// whitespace-separated `< p>` does not open a tag). Text between tags emits `.Space` and `.Plain`
+/// until `<` or `{`, so apostrophes, quotes, URLs, comments, and backticks stay plain. Attribute
+/// strings in tag headers are literal and may span lines. Multiline `State.Template` expressions
+/// preserve the JSX stack whenever `next_fp[40..63]` is unused (always for plain templates and
+/// depth `<= 3`, and for deeper templates whenever `tpl_decl` bytes `5..7` hold no outer
+/// interpolation slot and `for` bits fit in `ctrl_mask[24..31]` plus unused bytes `0..4`);
+/// otherwise, and on expression-brace or attribute-value marker overflow, JSX tracking resets to
+/// code instead of mis-closing or trapping later lines in text (while `<Foo<T>>` type-argument
+/// overflow aborts the current opening tag (and any enclosing direct-attribute tag headers) back to
+/// the enclosing stack, and open-tag overflow
+/// leaves the stack unchanged). Generic arrows `<T,>`, `<T = ...>`, `<T extends ...>` (including
+/// `<const T ...>` and negative literal constraints like `<T extends-1>`) abort back to code; at
+/// expression start, `extends` stays a JSX attribute only when followed by `=`, `:`, an
+/// identifier-continuing `-`, or tag close (`>` / `/>`), so non-terminal boolean
+/// `<Box extends disabled>`, `<const a="1">` (parsed as a generic arrow in TSX), and a valued
+/// hyphenated or namespaced first attribute on `<const>` (`<const data-id="1">`, `<const a:b="1">`)
+/// abort outside
+/// JSX text and direct JSX-valued attributes. Without a type or class-body parser, a
+/// single-uppercase-letter `<T>(` at expression start (including inside JSX `{...}`) aborts to
+/// code (covering `delete<T>(`, `type F = <T>(`, `render: <T>(`, and `interface I { <T>(`, at the
+/// cost of lexing `<T>(text)</T>` in those positions as code; inside JSX text or direct JSX-valued
+/// attributes it stays plain); remaining bare single-parameter forms such as `<TData>(` or
+/// `<T> (` in type-only positions, anonymous `function*<TData>`, or keyword-named generic methods
+/// leave a text frame open past the current line until a closing tag, lexing later lines (outside
+/// `{...}`) as `.Plain`.
 @derive(Copy, Eq)
 pub struct Lexer {
     pub language: Lang = .Plain
@@ -431,15 +468,17 @@ pub struct Lexer {
     priv next_at: u32 = 0u32
     /// Full 64-bit FNV-1a fingerprint while a mid-line `.Shell` `next` cursor is active. Outside
     /// `State.Template` in `.WebScript`, bits 32..63 persist the 32-bit `WsCtx.ext` `case` stack
-    /// (up to 4 × 8-bit `(case_depth, case_state)` entries) and bits 0..31 hold the 32-bit
+    /// (up to 4 × 8-bit `(case_depth, case_state)` entries in `js`/`ts`; in `jsx`/`tsx`, bits 32..39
+    /// hold 1 persisted outer `case` entry and bits 40..63 hold the upper 24 bits of the JSX stack) and bits 0..31 hold the 32-bit
     /// rolling FNV-1a fingerprint while a mid-line `next` cursor is active. During a plain
     /// top-level tagged `.WebScript` `State.Template` (`depth == 1 && braces[0] == 0`), bits 0..31
-    /// preserve outer `WsCtx.ext` losslessly. While `state` is a tagged `.WebScript` `State.Template`
-    /// with active/nested `${...}`,
+    /// preserve outer `WsCtx.ext` losslessly (and bits 40..63 retain the JSX stack in `jsx`/`tsx`).
+    /// While `state` is a tagged `.WebScript` `State.Template` with active/nested `${...}`,
     /// packs suspended outer interpolation `.Decl`/`ext` slots at bits `8*s..8*s+8`, and remaining
     /// unused slot bytes store overflow bits of the concatenated per-interpolation `for` header
     /// bitmask (starting at bit 8, after `State.Template.ctrl_mask` bits 24..31, before spilling
-    /// further into `next_at[0..30]`) so `Lexer` stays 64 bytes without shrinking stacks.
+    /// further into `next_at[0..30]`) so `Lexer` stays 64 bytes without shrinking stacks; in
+    /// `jsx`/`tsx`, bytes `5..7` (bits 40..63) hold the JSX stack when `tpl_has_jsx_hi_slot` holds.
     priv next_fp: u64 = 0u64
     /// Summary of the active cross-line construct, which `Lexer.state` reads (sealed `priv` so
     /// callers cannot assign `a.state = b.state` independently of companion metadata in `ws`,
@@ -694,24 +733,52 @@ priv fn Lexer.is_plain_tpl(lexer: Lexer) -> bool {
     }
 }
 
+priv fn Lexer.load_jsx(lexer: Lexer) -> u32 {
+    if !(lexer.language is .WebScript) || !lexer.is_jsx() { return 0 }
+    let lo: u32 = (lexer.flags >> 1).to_u32()
+    if lo == 0 { return 0 }
+    if lexer.state is .Template { depth, braces, parens, .. } {
+        if !lexer.has_tpl_decl() || !tpl_has_jsx_hi_slot(depth, braces, parens) { return 0 }
+    }
+    let hi: u32 = ((lexer.next_fp >> JSX_HI_SHIFT) & JSX_HI_MASK).to_u32()
+    lo | (hi << JSX_LO_BITS)
+}
+
+priv fn Lexer.store_jsx(mut lexer: Lexer, raw: u32) {
+    if !(lexer.language is .WebScript) || !lexer.is_jsx() { return }
+    if lexer.state is .Template { depth, braces, parens, .. } {
+        if !lexer.has_tpl_decl() || !tpl_has_jsx_hi_slot(depth, braces, parens) {
+            lexer.flags = SYNTAX_FLAG_JSX
+            return
+        }
+    }
+    let v: u32 = raw & JSX_RAW_MASK
+    let lo: u8 = (v & JSX_LO_MASK).to_u8()
+    let hi: u64 = (v >> JSX_LO_BITS).to_u64() & JSX_HI_MASK
+    lexer.flags = SYNTAX_FLAG_JSX | (lo << 1)
+    lexer.next_fp = (lexer.next_fp & JSX_FP_KEEP_MASK) | (hi << JSX_HI_SHIFT)
+}
+
 priv fn Lexer.load_ws(lexer: Lexer) -> WsCtx {
+    let is_jsx: bool = (lexer.language is .WebScript) && lexer.is_jsx()
+    let ext_mask: u32 = if is_jsx { SYNTAX_WS_CASE_MASK } else { SYNTAX_WS_EXT_MASK }
     if lexer.state is State.Template { depth, braces, parens, .. } {
         if lexer.has_tpl_decl() {
             if syntax_tpl_is_plain(depth, braces) {
-                let ext: u32 = (lexer.next_fp & SYNTAX_WS_EXT_MASK.to_u64()).to_u32()
+                let ext: u32 = (lexer.next_fp & ext_mask.to_u64()).to_u32()
                 return WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext }
             }
             if syntax_tpl_has_outer_ext_slot(syntax_tpl_hi_used(depth, braces, parens)) {
                 let e12: u32 = (lexer.next_at >> SYNTAX_TPL_OUTER_EXT_SHIFT) & SYNTAX_WS_EXT12_MASK
-                return WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext: syntax_ws_unpack_ext12(e12) }
+                return WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext: syntax_ws_unpack_ext12(e12) & ext_mask }
             }
             let (packed, e12) = syntax_tpl_unpack_outer_ws(lexer.ws.packed)
-            return WsCtx { masks: lexer.ws.masks, packed, ext: syntax_ws_unpack_ext12(e12) }
+            return WsCtx { masks: lexer.ws.masks, packed, ext: syntax_ws_unpack_ext12(e12) & ext_mask }
         }
         return WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext: 0u32 }
     }
     let ext: u32 = if lexer.language is .WebScript {
-        ((lexer.next_fp >> SYNTAX_WS_EXT_SHIFT) & SYNTAX_WS_EXT_MASK.to_u64()).to_u32()
+        ((lexer.next_fp >> SYNTAX_WS_EXT_SHIFT) & ext_mask.to_u64()).to_u32()
     } else {
         0u32
     }
@@ -719,21 +786,26 @@ priv fn Lexer.load_ws(lexer: Lexer) -> WsCtx {
 }
 
 priv fn Lexer.store_ws(mut lexer: Lexer, ws: WsCtx) {
+    let is_jsx: bool = (lexer.language is .WebScript) && lexer.is_jsx()
+    let ext_mask: u32 = if is_jsx { SYNTAX_WS_CASE_MASK } else { SYNTAX_WS_EXT_MASK }
+    let e: u32 = ws.ext & ext_mask
     if lexer.state is State.Template { depth, braces, parens, .. } {
         if lexer.has_tpl_decl() {
             if syntax_tpl_is_plain(depth, braces) {
+                let keep: u64 = if is_jsx { lexer.next_fp & JSX_HI_FP_MASK } else { 0 }
                 lexer.ws = WsPacked { masks: ws.masks, packed: ws.packed }
-                lexer.next_fp = (ws.ext & SYNTAX_WS_EXT_MASK).to_u64()
+                lexer.next_fp = keep | e.to_u64()
                 lexer.next_at = SYNTAX_TPL_NEXT_TAG
                 return
             }
             if syntax_tpl_has_outer_ext_slot(syntax_tpl_hi_used(depth, braces, parens)) {
                 lexer.ws = WsPacked { masks: ws.masks, packed: ws.packed }
                 let clear: u32 = SYNTAX_WS_EXT12_MASK << SYNTAX_TPL_OUTER_EXT_SHIFT
-                let e12: u32 = syntax_ws_pack_ext12(ws.ext)
+                let e12: u32 = syntax_ws_pack_ext12(e)
                 lexer.next_at = (lexer.next_at & (0xFFFF_FFFFu32 ^ clear)) | (e12 << SYNTAX_TPL_OUTER_EXT_SHIFT)
             } else {
-                lexer.ws = WsPacked { masks: ws.masks, packed: syntax_tpl_pack_outer_ws(ws) }
+                let ws_s: WsCtx = WsCtx { masks: ws.masks, packed: ws.packed, ext: e }
+                lexer.ws = WsPacked { masks: ws.masks, packed: syntax_tpl_pack_outer_ws(ws_s) }
             }
             return
         }
@@ -742,8 +814,8 @@ priv fn Lexer.store_ws(mut lexer: Lexer, ws: WsCtx) {
     }
     lexer.ws = WsPacked { masks: ws.masks, packed: ws.packed }
     if lexer.language is .WebScript {
-        let e: u32 = ws.ext & SYNTAX_WS_EXT_MASK
-        lexer.next_fp = (lexer.next_fp & SYNTAX_WS_FP_MASK) | (e.to_u64() << SYNTAX_WS_EXT_SHIFT)
+        let keep_mask: u64 = if is_jsx { SYNTAX_WS_FP_MASK | JSX_HI_FP_MASK } else { SYNTAX_WS_FP_MASK }
+        lexer.next_fp = (lexer.next_fp & keep_mask) | (e.to_u64() << SYNTAX_WS_EXT_SHIFT)
     }
 }
 
@@ -765,12 +837,17 @@ priv fn Lexer.clear_ws_line_start(mut lexer: Lexer) {
 
 priv fn Lexer.reset_ws(mut lexer: Lexer) {
     lexer.store_ws(WsCtx {})
-    lexer.flags = lexer.flags & SYNTAX_FLAG_JSX
+    if (lexer.language is .WebScript) && lexer.is_jsx() {
+        lexer.store_jsx(0)
+    } else {
+        lexer.flags = lexer.flags & SYNTAX_FLAG_JSX
+    }
     if !(lexer.state is State.Template { .. }) { lexer.tpl_block = 0u16 }
 }
 
 /// True when `next_fp` and `next_at[0..30]` hold packed `.WebScript` `State.Template` metadata
-/// rather than a mid-line `next` cursor fingerprint. Requires `SYNTAX_TPL_NEXT_TAG` (bit 31) so a
+/// (plus the upper 24 JSX stack bits in `next_fp[40..63]` when `tpl_has_jsx_hi_slot` holds in
+/// `jsx`/`tsx`) rather than a mid-line `next` cursor fingerprint. Requires `SYNTAX_TPL_NEXT_TAG` (bit 31) so a
 /// caller that overwrites `Lexer.state` independently after a mid-line `next` call cannot leak a
 /// stale line fingerprint or byte offset (under the full-`Lexer` checkpoint contract).
 priv fn Lexer.has_tpl_decl(lexer: Lexer) -> bool {
@@ -780,7 +857,15 @@ priv fn Lexer.has_tpl_decl(lexer: Lexer) -> bool {
 }
 
 priv fn Lexer.tpl_decl(lexer: Lexer) -> u64 {
-    if lexer.has_tpl_decl() && !lexer.is_plain_tpl() { lexer.next_fp } else { 0u64 }
+    if !lexer.has_tpl_decl() || lexer.is_plain_tpl() { return 0 }
+    if lexer.is_jsx() {
+        if lexer.state is .Template { depth, braces, parens, .. } {
+            if tpl_has_jsx_hi_slot(depth, braces, parens) {
+                return lexer.next_fp & JSX_FP_KEEP_MASK
+            }
+        }
+    }
+    lexer.next_fp
 }
 
 priv fn Lexer.tpl_for_hi(lexer: Lexer) -> u32 {
@@ -1173,6 +1258,7 @@ priv fn syntax_ws_replay_prefix(line: str, at: u64, full_bytes: [u8], full_n: u6
             && pbytes[last_start] == 47u8 && pbytes[last_start + 1u64] == 47u8 {
             return .Unknown
         }
+        if jsx && !jsx_is_code(tmp.load_jsx()) { return .Disallow }
         return if tmp.load_ws().allows_regex(full_bytes, at, full_n, jsx) { .Allow } else { .Disallow }
     }
     if tmp.state is State.Template { depth, braces, in_block, quote, ws_prev, .. } {
@@ -1638,9 +1724,12 @@ priv fn syntax_ws_line_comment_end(bytes: [u8], from: u64, n: u64) -> u64 {
 }
 
 priv fn WsCtx.allows_regex(ctx: WsCtx, bytes: [u8], at: u64, n: u64, jsx: bool) -> bool {
-    let ok: bool = syntax_ws_prev_allows_regex(ctx.prev())
+    ctx.allows_expr_start() && (!jsx || !syntax_ws_is_jsx_close(bytes, at, n))
+}
+
+priv fn WsCtx.allows_expr_start(ctx: WsCtx) -> bool {
+    syntax_ws_prev_allows_regex(ctx.prev())
         || ((ctx.prev() is .Disallow) && ctx.aux_tag() == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS)
-    ok && (!jsx || !syntax_ws_is_jsx_close(bytes, at, n))
 }
 
 priv fn WsCtx.advance(mut ctx: WsCtx, bytes: [u8], line: str, start: u64, end: u64, tone: Tone) {
@@ -2199,17 +2288,38 @@ priv fn syntax_tpl_for_need(depth: u8, braces: [u16; 8], parens: [u8; 8]) -> u32
     need
 }
 
-priv fn syntax_tpl_hi_used(depth: u8, braces: [u16; 8], parens: [u8; 8]) -> u32 {
-    let d: u8 = if depth == 0u8 { 1u8 } else if depth > SYNTAX_TEMPLATE_MAX_DEPTH { SYNTAX_TEMPLATE_MAX_DEPTH } else { depth }
-    let active_slot: u8 = syntax_tpl_active_slot(d, braces)
-    let f_shift: u32 = 8u32
-    let fk: u8 = 0u8
-    while fk < SYNTAX_TEMPLATE_MAX_DEPTH && f_shift < 64u32 {
-        if !syntax_tpl_is_outer_slot(fk, d, active_slot, braces) {
-            f_shift += 8u32
-        }
-        fk += 1u8
+priv fn tpl_clamp_depth(depth: u8) -> u8 {
+    if depth == 0 { 1 } else if depth > SYNTAX_TEMPLATE_MAX_DEPTH { SYNTAX_TEMPLATE_MAX_DEPTH } else { depth }
+}
+
+priv fn tpl_for_cap_below(d: u8, active_slot: u8, braces: [u16; 8], limit: u8) -> u32 {
+    let cap: u32 = 8
+    let fk: u8 = 0
+    while fk < limit && cap < 64 {
+        if !syntax_tpl_is_outer_slot(fk, d, active_slot, braces) { cap += 8 }
+        fk += 1
     }
+    cap
+}
+
+/// True when `Lexer.next_fp[40..63]` (`tpl_decl` bytes `5..7`) is unused by the active
+/// `State.Template` and may hold the upper 24 bits of the enclosing JSX stack.
+priv fn tpl_has_jsx_hi_slot(depth: u8, braces: [u16; 8], parens: [u8; 8]) -> bool {
+    if syntax_tpl_is_plain(depth, braces) { return true }
+    let d: u8 = tpl_clamp_depth(depth)
+    let active_slot: u8 = syntax_tpl_active_slot(d, braces)
+    let fk: u8 = JSX_TPL_FIRST_HI_BYTE
+    while fk < SYNTAX_TEMPLATE_MAX_DEPTH {
+        if syntax_tpl_is_outer_slot(fk, d, active_slot, braces) { return false }
+        fk += 1
+    }
+    syntax_tpl_for_need(d, braces, parens) <= tpl_for_cap_below(d, active_slot, braces, JSX_TPL_FIRST_HI_BYTE)
+}
+
+priv fn syntax_tpl_hi_used(depth: u8, braces: [u16; 8], parens: [u8; 8]) -> u32 {
+    let d: u8 = tpl_clamp_depth(depth)
+    let active_slot: u8 = syntax_tpl_active_slot(d, braces)
+    let f_shift: u32 = tpl_for_cap_below(d, active_slot, braces, SYNTAX_TEMPLATE_MAX_DEPTH)
     let for_need: u32 = syntax_tpl_for_need(d, braces, parens)
     if for_need > f_shift { for_need - f_shift } else { 0u32 }
 }
@@ -2240,7 +2350,7 @@ priv fn syntax_scan_template_from(
     mut regex_budget: u64,
 ) -> LexScan {
     let i: u64 = from
-    let depth: u8 = if depth_in == 0u8 { 1u8 } else if depth_in > SYNTAX_TEMPLATE_MAX_DEPTH { SYNTAX_TEMPLATE_MAX_DEPTH } else { depth_in }
+    let depth: u8 = tpl_clamp_depth(depth_in)
     let braces: [u16; 8] = braces_in
     let ws_stack: [WsCtx; 8] = [WsCtx {}; 8]
     let active_slot: u8 = syntax_tpl_active_slot(depth, braces)
@@ -2502,7 +2612,7 @@ priv fn syntax_scan_template_from(
                 ws_stack[slot] = ws
                 i = end
             } else if syntax_is_operator(c) {
-                let end: u64 = syntax_scan_operator(.WebScript, bytes, i, n)
+                let end: u64 = syntax_scan_operator(.WebScript, bytes, i, n, .Off)
                 ws.advance(bytes, line, i, end, .Operator)
                 ws_stack[slot] = ws
                 i = end
@@ -2618,13 +2728,17 @@ priv fn syntax_blood_keyword(word: str) -> bool {
 }
 
 priv fn syntax_apply_template_scan(mut lexer: Lexer, scan: LexScan) -> Run {
+    let saved_jsx: u32 = lexer.load_jsx()
     if scan.closed {
         if lexer.state is State.Template { .. } {
             let outer_ws: WsCtx = lexer.load_ws()
             lexer.state = .Normal
             lexer.next_at = 0u32
             lexer.next_fp = 0u64
-            if lexer.language is .WebScript { lexer.store_ws(outer_ws) }
+            if lexer.language is .WebScript {
+                lexer.store_ws(outer_ws)
+                if lexer.is_jsx() { lexer.store_jsx(saved_jsx) }
+            }
         } else {
             lexer.state = .Normal
         }
@@ -2656,6 +2770,7 @@ priv fn syntax_apply_template_scan(mut lexer: Lexer, scan: LexScan) -> Run {
             lexer.next_fp = scan.tpl_decl
             lexer.next_at = SYNTAX_TPL_NEXT_TAG | (scan.tpl_for_hi & SYNTAX_TPL_FOR_HI_MASK)
             lexer.store_ws(outer_ws)
+            if lexer.is_jsx() { lexer.store_jsx(saved_jsx) }
         } else {
             lexer.next_fp = 0u64
             lexer.next_at = 0u32
@@ -2825,7 +2940,8 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
         return Run { end: j, tone: tone }
     }
     if syntax_is_operator(byte) {
-        let end: u64 = syntax_scan_operator(lang, bytes, at, n)
+        let op_mode: JsxOp = if (lang is .WebScript) && jsx { jsx_op_mode(lexer.load_jsx()) } else { .Off }
+        let end: u64 = syntax_scan_operator(lang, bytes, at, n, op_mode)
         if (lang is .Shell) && !shell_no_hd && !lexer.in_shell_arith()
             && byte == 60u8 && at + 1u64 < n && bytes[at + 1u64] == 60u8
             && !lexer.has_shell_heredoc_valid() && at < SYNTAX_NEXT_NONE.to_u64() {
@@ -2834,8 +2950,10 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
         return Run { end, tone: .Operator }
     }
     if syntax_is_punctuation(byte) {
+        let jsx_raw: u32 = if (lang is .WebScript) && jsx { lexer.load_jsx() } else { 0 }
         let j = at + 1u64
         while j < n && syntax_is_punctuation(bytes[j]) {
+            if jsx_raw != 0 && jsx_breaks_punct(jsx_raw, byte, bytes[j]) { break }
             if has_at_attribute(lang) && bytes[j] == 64u8 && j + 1u64 < n
                 && syntax_ident_start(lang, bytes[j + 1u64]) {
                 break
@@ -2853,7 +2971,7 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
 }
 
 /// Start lexing a line stream for the named language.
-/// JSX closing-tag disambiguation (`</tag>`) is enabled only for `jsx` and `tsx` (not `js`/`ts`).
+/// JSX text, tag, and closing-tag tracking (`</tag>`) are enabled only for `jsx` and `tsx` (not `js`/`ts`).
 pub fn start(language: str) -> Lexer {
     let (lo, hi) = syntax_trim_bounds(language)
     let is_jsx: bool = lo < hi
@@ -2879,6 +2997,34 @@ pub fn Lexer.reset(mut lexer: Lexer) {
 
 priv fn syntax_advance_ws(mut lexer: Lexer, bytes: [u8], line: str, start: u64, end: u64, tone: Tone) {
     let ws: WsCtx = lexer.load_ws()
+    if lexer.is_jsx() {
+        let jsx_raw: u32 = lexer.load_jsx()
+        let open_ok: JsxOpen = if ws.allows_expr_start() {
+            .Allowed
+        } else if ws.after_var_decl() {
+            .AfterConst
+        } else {
+            .Blocked
+        }
+        let (next_jsx, action) = advance_jsx(jsx_raw, open_ok, bytes, line, start, end, tone)
+        match action {
+            .Skip => {},
+            .Advance => ws.advance(bytes, line, start, end, tone),
+            .AllowThenAdvance => {
+                ws.set_prev(.Allow)
+                ws.advance(bytes, line, start, end, tone)
+            },
+            .AdvanceThenAllow => {
+                ws.advance(bytes, line, start, end, tone)
+                ws.set_prev(.Allow)
+            },
+            .SetAllow => ws.set_prev(.Allow),
+            .SetDisallow => ws.set_prev(.Disallow),
+        }
+        lexer.store_ws(ws)
+        if next_jsx != jsx_raw { lexer.store_jsx(next_jsx) }
+        return
+    }
     let for_hi: u32 = (lexer.flags.to_u32() >> 1u32) & 0x7Fu32
     let next_hi: u32 = ws.advance_with_for(bytes, line, start, end, tone, for_hi, SYNTAX_WS_FOR_EXT_BITS)
     lexer.store_ws(ws)
@@ -2958,8 +3104,15 @@ priv fn syntax_next_ctx(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u6
         false
     }
     if lexer.state is .Normal {
+        if (lexer.language is .WebScript) && lexer.is_jsx() {
+            let jsx_raw: u32 = lexer.load_jsx()
+            if jsx_is_text(jsx_raw) { return scan_jsx_text(bytes, at, n) }
+            let ws_ok: bool = bytes[at] == '/' && jsx_is_code(jsx_raw)
+                && lexer.load_ws().allows_regex(bytes, at, n, true)
+            return syntax_normal(mut lexer, bytes, line, at, n, mut regex_budget, ws_ok, false, false)
+        }
         let ws_ok: bool = (lexer.language is .WebScript) && bytes[at] == 47u8
-            && lexer.load_ws().allows_regex(bytes, at, n, lexer.is_jsx())
+            && lexer.load_ws().allows_regex(bytes, at, n, false)
         return syntax_normal(mut lexer, bytes, line, at, n, mut regex_budget, ws_ok, shell_no_cmt, false)
     }
     if lexer.state is State.DiffHunk { .. } { return syntax_diff_run(mut lexer, bytes, at, n) }
@@ -3036,7 +3189,8 @@ priv fn syntax_next_ctx(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u6
 priv fn syntax_next_inner(mut lexer: Lexer, line: str, start_at: u64, mut regex_budget: u64, use_ctx: bool) -> Run {
     let n = line.len()
     if n == 0u64 {
-        if syntax_is_line_continued_quote(lexer.language, lexer.state) || (lexer.state is .LineComment) {
+        if (syntax_is_line_continued_quote(lexer.language, lexer.state) && !is_jsx_attr_quote(lexer))
+            || (lexer.state is .LineComment) {
             lexer.state = .Normal
             if lexer.language is .C { lexer.set_c_esc(false) }
         } else if (lexer.language is .C) && (lexer.state is State.BlockComment { .. }) {
@@ -3103,7 +3257,8 @@ priv fn syntax_next_inner(mut lexer: Lexer, line: str, start_at: u64, mut regex_
     let bytes: [u8] = line
     let at = syntax_align(bytes, start_at, n)
     if at >= n { return Run { end: n, tone: .Plain } }
-    if !use_ctx && (lexer.state is .Normal) && (lexer.language is .WebScript) && bytes[at] == 47u8 {
+    if !use_ctx && (lexer.state is .Normal) && (lexer.language is .WebScript) && bytes[at] == '/'
+        && jsx_is_code(lexer.load_jsx()) {
         let is_cmt: bool = at + 1u64 < n && (bytes[at + 1u64] == 47u8 || bytes[at + 1u64] == 42u8)
         let jsx: bool = lexer.is_jsx()
         let ok: bool = !is_cmt && syntax_ws_regex_allowed(bytes, line, at, n, jsx)
@@ -3126,7 +3281,8 @@ priv fn syntax_next_inner(mut lexer: Lexer, line: str, start_at: u64, mut regex_
 /// Contiguous sequential calls (including starting at offset `0` of the next line after reaching
 /// EOL) preserve cross-line WebScript `WsCtx` and Shell state:
 /// - **Lines `<= 1024` bytes (`SYNTAX_REGEX_NEXT_CAP`):** WebScript verifies the full line with a
-///   32-bit FNV-1a fingerprint (top 32 bits of `next_fp` hold `WsCtx.ext`); Shell verifies
+///   32-bit FNV-1a fingerprint (top 32 bits of `next_fp` hold `WsCtx.ext` in `js`/`ts`, or 1 `case`
+///   slot plus the upper 24 JSX stack bits in `jsx`/`tsx`); Shell verifies
 ///   `bytes[0..at]` with a 64-bit fingerprint and replays `0..at` on mismatch or unescaped `<<`,
 ///   `((`, `))` straddling `at` for replayable line entries (`.Normal`, `.QuoteDouble`,
 ///   `.QuoteSingle`, `.QuoteAnsiC`). Non-replayable entries (`SH_ENTRY_OTHER`, e.g. lines resuming
@@ -3150,10 +3306,10 @@ priv fn syntax_next_inner(mut lexer: Lexer, line: str, start_at: u64, mut regex_
 ///   a running FNV-1a prefix hash over `bytes[0..at]`, verified on every call with `at <= 1024`
 ///   and once at EOL past `1024`.
 /// - **WebScript `WsCtx` bounds:** within the fixed 64-byte `Lexer` (alongside 12-bit
-///   `ctrl_mask`/`block_mask` and 15-bit `for_mask`), 32-bit `WsCtx.ext` stacks up to 4
-///   simultaneously active nested `switch` `case` labels (`case_depth` `1..=14`, `case_state`
+///   `ctrl_mask`/`block_mask` and 15-bit `for_mask`, or 8-bit `for_mask` in `jsx`/`tsx`), `WsCtx.ext` stacks up to 4
+///   simultaneously active nested `switch` `case` labels (1 persisted outer label in `jsx`/`tsx`; `case_depth` `1..=14`, `case_state`
 ///   `1..=14`, balancing up to 13 nested `?`/`:` ternaries per label; a 14th nested `?` pops that
-///   label conservatively instead of clamping). All 4 labels survive plain top-level multiline
+///   label conservatively instead of clamping). All persisted labels (4 in `js`/`ts`, 1 in `jsx`/`tsx`) survive plain top-level multiline
 ///   templates losslessly; nested `${...}` templates compact the innermost label plus one enclosing
 ///   `case_state == 1` depth into 12-bit `ext12` when the slot fits, and fall back to the innermost
 ///   label (`case_state` `1..=3`, `case_delta` `0..=4`) when `hi_used > 19`.
@@ -3171,7 +3327,6 @@ pub fn next(mut lexer: Lexer, line: str, start_at: u64) -> Run {
     let is_ws: bool = lexer.language is .WebScript
     let is_shell: bool = lexer.language is .Shell
     if n == 0u64 && start_at == 0u64 {
-        let run: Run = syntax_next_inner(mut lexer, line, 0u64, mut budget, true)
         if is_ws {
             if !lexer.is_next_at_zero() {
                 lexer.reset_ws()
@@ -3179,6 +3334,7 @@ pub fn next(mut lexer: Lexer, line: str, start_at: u64) -> Run {
                 lexer.clear_ws_line_start()
             }
         }
+        let run: Run = syntax_next_inner(mut lexer, line, 0, mut budget, true)
         if is_shell {
             if lexer.next_at != 0u32 { lexer.clear_shell_arith() }
             lexer.clear_shell_entry()
@@ -3591,8 +3747,11 @@ pub fn next(mut lexer: Lexer, line: str, start_at: u64) -> Run {
             ws0.mark_line_start()
             lexer.store_ws(ws0)
         }
+    } else if mismatch && lexer.is_jsx() {
+        lexer.store_jsx(0)
     }
     let was_ws_normal: bool = lexer.state is .Normal
+    let was_jsx_code: bool = !lexer.is_jsx() || jsx_is_code(lexer.load_jsx())
     let was_ws_quote: bool = (lexer.state is .QuoteDouble) || (lexer.state is .QuoteSingle)
     // Tracked calls always rely on `WsCtx` (plus the verified `[max(0, at - 2)..h_old]` window tag)
     // so `/` past 1024 neither reads unverified `0..at - 2` bytes (preventing ABA probe flips) nor
@@ -3625,7 +3784,7 @@ pub fn next(mut lexer: Lexer, line: str, start_at: u64) -> Run {
                         let re_h: u64 = if spent >= n - end { n } else { end + spent }
                         if re_h > h_new { h_new = re_h }
                     }
-                    if was_ws_normal && bytes[at] == 47u8 && (run.tone is .Operator) && end == at + 1u64
+                    if was_ws_normal && was_jsx_code && bytes[at] == '/' && (run.tone is .Operator) && end == at + 1
                         && lexer.is_jsx() && at > 0u64 && bytes[at - 1u64] == 60u8
                         && !(at >= 2u64 && bytes[at - 2u64] == 60u8) {
                         let (_, jsx_h) = syntax_ws_jsx_close_scan(bytes, at, n)

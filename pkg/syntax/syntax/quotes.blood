@@ -24,9 +24,11 @@ priv fn syntax_scan_quote_run(mut lexer: Lexer, bytes: [u8], from: u64, n: u64, 
     if lexer.language is .C {
         return syntax_scan_c_quote(mut lexer, bytes, from, n, quote, open_state)
     }
-    let mode: QuoteMode = syntax_quote_mode(lexer.language, quote, open_state)
+    let jsx_attr: bool = is_jsx_attr_quote(lexer)
+    let mode: QuoteMode = if jsx_attr { .Literal } else { syntax_quote_mode(lexer.language, quote, open_state) }
     let scan: LexScan = syntax_scan_quote_from(bytes, from, n, quote, mode)
-    lexer.state = if syntax_quote_continues(lexer.language, open_state, scan) { open_state } else { .Normal }
+    let cont: bool = if jsx_attr { !scan.closed } else { syntax_quote_continues(lexer.language, open_state, scan) }
+    lexer.state = if cont { open_state } else { .Normal }
     Run { end: scan.end, tone: .StringLit }
 }
 
